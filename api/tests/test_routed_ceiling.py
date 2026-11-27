@@ -123,6 +123,27 @@ class TestMisconfiguredCoreSet:
         monkeypatch.setenv("BENCHMARK_ENDPOINT_TARGETS_PER_PASS", "100")
         for i in range(15):
             seed_model(db, f"m{i:02d}", [f"p{j}" for j in range(12)])
+        # compute() now trims a core that cannot fit the baseline, so record
+        # the overspending set directly: this test is about the ceiling being
+        # the backstop when the core-set record itself is wrong.
+        members = core_set.select(db, now=NOW)
+        db.provider_state.update_one(
+            {"_id": core_set.STATE_ID},
+            {
+                "$set": {
+                    "provider": "openrouter",
+                    "kind": "core_set",
+                    "policy_version": core_set.CORE_SET_POLICY_VERSION,
+                    "computed_at": NOW,
+                    "core_interval_seconds": core_set.core_interval_seconds(),
+                    "tail_interval_cap_seconds": policies.model_measurement_period_seconds(),
+                    "tail_stretch": core_set.MAX_TAIL_STRETCH,
+                    "members": members,
+                }
+            },
+            upsert=True,
+        )
+        assert len(members) == 25
 
         created = 0
         now = NOW

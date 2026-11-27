@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import signal
 import threading
@@ -184,10 +185,10 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
     # core-set members (every 5.5h, see ops/core_set.py) and targets pinned to
     # the reasoning profile (once a day, see policies.reasoning_publish_enabled).
     # The rest of a model's endpoints keep rotating, at the tier interval
-    # stretched by the factor that holds total jobs/day at the flat baseline.
+    # stretched by the factor that holds total jobs/day at the flat baseline,
+    # but never past one turn per model measurement period.
     core_doc = core_set.refresh_if_stale(db, provider=provider, now=now)
     core_members = core_set.members_by_target(core_doc)
-    tail_stretch = float(core_doc.get("tail_stretch") or 1.0) if core_doc else 1.0
     core_interval = int(core_doc["core_interval_seconds"]) if core_doc else 0
     pinned = _pinned_profiles(db, provider=provider)
 
@@ -238,7 +239,7 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
         if not tail_rows:
             continue
         endpoint_count = len(tail_rows)
-        model_interval = int(policies.endpoint_tier_interval_seconds(provider_count) * tail_stretch)
+        model_interval = core_set.tail_interval_for(core_doc, policies.endpoint_tier_interval_seconds(provider_count))
         endpoint_cadence = model_interval * endpoint_count
         model_last_attempt: datetime | None = None
         endpoint_docs: list[tuple[str, dict]] = []
@@ -304,6 +305,27 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
             candidates.append((priority, model_id, tag, endpoint_cadence))
     candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
     return candidates
+
+
+def _endpoint_plan_room(db, *, provider: str, now: datetime) -> int | None:
+    """Endpoint jobs this lane may still admit today under its own plan.
+
+    The core set is costed against the flat rotation's jobs/day baseline, so
+    in steady state the scheduler asks for about that much. A backlog (after a
+    policy change, an outage or a key cap) would otherwise be admitted
+    `endpoint_targets_per_pass` at a time until the hard routed ceiling
+    refuses it, which pages as if a setting had asked for more than the
+    budget. Pacing to the plan spreads a catch-up over the following days,
+    stalest first, and leaves the ceiling as the backstop for a plan that is
+    itself wrong. None when there is no plan to pace to.
+    """
+    if provider not in policies.ROUTED_LANES:
+        return None
+    doc = core_set.refresh_if_stale(db, provider=provider, now=now)
+    plan = float((doc or {}).get("baseline_jobs_per_day") or 0)
+    if plan <= 0:
+        return None
+    return max(0, math.ceil(plan) - queue.routed_jobs_last_24h(db, provider=provider, now=now))
 
 
 def scheduler_pass(*, providers: str | None, limit: int, cadence_seconds: int) -> int:
@@ -375,6 +397,9 @@ def scheduler_pass(*, providers: str | None, limit: int, cadence_seconds: int) -
             # competing for the model allowance.
             if endpoint_mode:
                 endpoint_budget = policies.endpoint_targets_per_pass()
+                plan_room = _endpoint_plan_room(db, provider=provider, now=now)
+                if plan_room is not None:
+                    endpoint_budget = min(endpoint_budget, plan_room)
                 created_endpoints = 0
                 catalogue = {
                     (r["model_id"], r["endpoint_tag"]): r

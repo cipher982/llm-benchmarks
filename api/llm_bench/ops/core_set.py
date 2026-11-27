@@ -14,6 +14,17 @@ walks all six 4h blocks). The rest of the catalogue is slowed by exactly the
 factor that keeps total jobs per day at or below what the rotation alone
 would create, so concentration is a redistribution, never a spend increase.
 
+The slowdown has a floor on coverage: no tail model is pushed past one turn
+per measurement period (`policies.model_measurement_period_seconds`, 6 days
+at FRESH_MINUTES=5760), the period the `desired_models_are_being_measured`
+invariant assumes. An unbounded stretch reached 8x on 2026-11-27 (46 core
+endpoints against a 229 jobs/day baseline), which put the 1-2 provider tier
+at one turn every 33 days against a 24-day coverage horizon: fifty-odd
+healthy, listed models went unmeasured by design. When the core cannot fit
+beside a tail held to that floor, the core gives way, lowest priority first
+(second endpoints, then recent models, then rank, then flagships), and the
+dropped members are recorded with the arithmetic.
+
 The selection is recomputed once a day from `bench_endpoints` and the
 OpenRouter catalogue and written to `provider_state` with a reason per
 member, the arithmetic, and a timestamp. Nothing here is a hand-written list:
@@ -23,6 +34,7 @@ restores the flat rotation.
 
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime
 from datetime import timedelta
@@ -38,7 +50,7 @@ from llm_bench.scheduler.mongo import models_collection_name
 STATE_ID = "openrouter:core_set"
 PROVIDER_STATE_COLLECTION = "provider_state"
 CATALOG_COLLECTION = "openrouter_catalog"
-CORE_SET_POLICY_VERSION = 2
+CORE_SET_POLICY_VERSION = 3
 
 # 5.5h: 4.36 samples/day per core endpoint, so thirty deduplicated samples
 # arrive inside the seven-day publication window, and successive samples land
@@ -61,8 +73,15 @@ RECENT_DAYS = 14
 FIRST_PARTY_VENDORS: tuple[str, ...] = ("anthropic", "openai", "google", "x-ai", "mistralai")
 
 # The stretch cannot be less than one (that would speed the tail up) and is
-# capped so a pathological population cannot park the tail for months.
+# capped so a pathological population cannot park the tail for months. The
+# coverage floor (tail_interval_seconds) bounds each model's interval more
+# tightly than this whenever a cap is in force.
 MAX_TAIL_STRETCH = 50.0
+
+# Trim order when the core does not fit beside a covered tail: the first role
+# listed is the last to go. Breadth before depth, so a model's second endpoint
+# is dropped before any model loses its only core endpoint.
+ROLE_PRIORITY: tuple[str, ...] = ("flagship", "top", "recent", "depth")
 
 DAY_SECONDS = 86400.0
 
@@ -198,7 +217,7 @@ def select(db: Database, *, provider: str = "openrouter", now: datetime | None =
     members: list[dict[str, Any]] = []
     chosen: set[tuple[str, str]] = set()
 
-    def add(model_id: str, row: dict[str, Any], reason: str, count: int) -> None:
+    def add(model_id: str, row: dict[str, Any], reason: str, count: int, role: str) -> None:
         key = (model_id, row["endpoint_tag"])
         if key in chosen:
             return
@@ -210,6 +229,7 @@ def select(db: Database, *, provider: str = "openrouter", now: datetime | None =
                 "provider_canonical": row.get("provider_canonical")
                 or endpoint_discovery.provider_canonical(row["endpoint_tag"]),
                 "reason": reason,
+                "role": role,
                 "provider_count": count,
                 "or_uptime_1d": row.get("or_uptime_1d"),
                 "or_throughput_p50": row.get("or_throughput_p50"),
@@ -218,13 +238,14 @@ def select(db: Database, *, provider: str = "openrouter", now: datetime | None =
 
     for rank, (model_id, rows, count) in enumerate(ranked[:TOP_MODELS], start=1):
         take = 2 if rank <= DEEP_MODELS else 1
-        for row in sorted(rows, key=_served_rank)[:take]:
+        for position, row in enumerate(sorted(rows, key=_served_rank)[:take]):
             add(
                 model_id,
                 row,
                 f"rank {rank} model by provider count ({count} providers); "
                 "best-served endpoint by OpenRouter uptime then throughput",
                 count,
+                "top" if position == 0 else "depth",
             )
 
     for model_id, why in sorted(_recent_models(db, now=now).items()):
@@ -232,14 +253,42 @@ def select(db: Database, *, provider: str = "openrouter", now: datetime | None =
         if not rows:
             continue
         best = sorted(rows, key=_served_rank)[0]
-        add(model_id, best, why + "; best-served endpoint", provider_count(rows))
+        add(model_id, best, why + "; best-served endpoint", provider_count(rows), "recent")
 
     for model_id, why in sorted(_flagship_models(db, rows_by_model).items()):
         rows = rows_by_model[model_id]
         best = sorted(rows, key=_served_rank)[0]
-        add(model_id, best, why + "; best-served endpoint", provider_count(rows))
+        add(model_id, best, why + "; best-served endpoint", provider_count(rows), "flagship")
 
+    # Highest priority first, so trimming from the end drops the least
+    # valuable member. The sort is stable: within a role, selection order.
+    members.sort(key=lambda m: ROLE_PRIORITY.index(m["role"]))
     return members
+
+
+def tail_interval_seconds(tier_seconds: int, stretch: float, cap_seconds: int | None) -> int:
+    """One tail model's interval between opportunities.
+
+    The stretch slows the tier interval down, but never past the coverage cap,
+    and the cap never speeds up a tier that is already slower than it.
+    """
+    stretched = tier_seconds * stretch
+    if cap_seconds:
+        stretched = min(stretched, max(tier_seconds, cap_seconds))
+    return int(stretched)
+
+
+def tail_interval_for(doc: dict[str, Any] | None, tier_seconds: int) -> int:
+    """The tail interval the recorded core set prescribes for one tier."""
+    if not doc:
+        return tier_seconds
+    stretch = float(doc.get("tail_stretch") or 1.0)
+    cap = doc.get("tail_interval_cap_seconds")
+    return tail_interval_seconds(tier_seconds, stretch, int(cap) if cap else None)
+
+
+def _tail_jobs_per_day(tail_tiers: list[int], stretch: float, cap_seconds: int | None) -> float:
+    return sum(DAY_SECONDS / tail_interval_seconds(tier, stretch, cap_seconds) for tier in tail_tiers)
 
 
 def budget(
@@ -247,6 +296,7 @@ def budget(
     members: list[dict[str, Any]],
     *,
     interval_seconds: int,
+    cap_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Jobs-per-day arithmetic that makes concentration spend-neutral.
 
@@ -254,40 +304,108 @@ def budget(
                per tier interval, every model.
     core       len(members) * 86400 / interval.
     tail       the rotation over models that still have a non-core endpoint.
-    stretch    tail / (baseline - core), floored at 1, so
-               core + tail / stretch <= baseline.
+    stretch    the smallest factor >= 1 with core + tail(stretch) <= baseline,
+               where each tail model's interval is its tier interval times
+               the stretch, held at or under `cap_seconds`. Without a cap this
+               is tail / (baseline - core).
+    fits       whether that factor exists. When it does not, the projection
+               exceeds the baseline and the caller must shrink the core.
     """
     core_keys = {(m["model_id"], m["endpoint_tag"]) for m in members}
     baseline = 0.0
-    tail = 0.0
+    tail_tiers: list[int] = []
     for model_id, rows in rows_by_model.items():
-        per_day = DAY_SECONDS / policies.endpoint_tier_interval_seconds(provider_count(rows))
-        baseline += per_day
+        tier = policies.endpoint_tier_interval_seconds(provider_count(rows))
+        baseline += DAY_SECONDS / tier
         if any((model_id, row["endpoint_tag"]) not in core_keys for row in rows):
-            tail += per_day
+            tail_tiers.append(tier)
+    tail = sum(DAY_SECONDS / tier for tier in tail_tiers)
     core = len(members) * DAY_SECONDS / interval_seconds
     headroom = baseline - core
-    if tail <= 0:
+
+    def fits_at(stretch: float) -> bool:
+        return core + _tail_jobs_per_day(tail_tiers, stretch, cap_seconds) <= baseline + 1e-9
+
+    if not tail_tiers:
         stretch = 1.0
-    elif headroom <= 0:
+        fits = core <= baseline + 1e-9
+    elif fits_at(1.0):
+        stretch = 1.0
+        fits = True
+    elif not fits_at(MAX_TAIL_STRETCH):
         stretch = MAX_TAIL_STRETCH
-    else:
+        fits = False
+    elif cap_seconds is None:
         stretch = min(MAX_TAIL_STRETCH, max(1.0, tail / headroom))
+        fits = True
+    else:
+        # Tail jobs/day only falls as the stretch grows, so bisect for the
+        # smallest stretch that fits. Keep the upper bound: it always fits.
+        low, high = 1.0, MAX_TAIL_STRETCH
+        for _ in range(60):
+            mid = (low + high) / 2
+            if fits_at(mid):
+                high = mid
+            else:
+                low = mid
+        stretch = high
+        fits = True
+    # Stored to four places, rounded up: the scheduler reads the stored
+    # figure, and a larger stretch only lowers tail jobs/day, so it still fits.
+    stretch = math.ceil(stretch * 10_000) / 10_000
     return {
         "baseline_jobs_per_day": round(baseline, 2),
         "core_jobs_per_day": round(core, 2),
         "tail_jobs_per_day_unstretched": round(tail, 2),
-        "tail_stretch": round(stretch, 4),
-        "projected_jobs_per_day": round(core + tail / stretch, 2),
+        "tail_stretch": stretch,
+        "tail_interval_cap_seconds": cap_seconds,
+        "projected_jobs_per_day": round(core + _tail_jobs_per_day(tail_tiers, stretch, cap_seconds), 2),
+        "fits": fits,
     }
+
+
+def fit(
+    rows_by_model: dict[str, list[dict[str, Any]]],
+    members: list[dict[str, Any]],
+    *,
+    interval_seconds: int,
+    cap_seconds: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Drop core members, lowest priority first, until the core fits.
+
+    `members` must already be in priority order (select() returns it so).
+    Returns the kept members, the dropped ones, and the final arithmetic.
+    """
+    kept = list(members)
+    dropped: list[dict[str, Any]] = []
+    while True:
+        arithmetic = budget(rows_by_model, kept, interval_seconds=interval_seconds, cap_seconds=cap_seconds)
+        if arithmetic["fits"] or not kept:
+            return kept, dropped, arithmetic
+        dropped.append(kept.pop())
 
 
 def compute(db: Database, *, provider: str = "openrouter", now: datetime | None = None) -> dict[str, Any]:
     """Select, cost, and record the core set."""
     now = now or datetime.now(timezone.utc)
     interval = core_interval_seconds()
-    members = select(db, provider=provider, now=now)
-    arithmetic = budget(endpoint_rows_by_model(db, provider=provider), members, interval_seconds=interval)
+    cap = policies.model_measurement_period_seconds()
+    rows_by_model = endpoint_rows_by_model(db, provider=provider)
+    selected = select(db, provider=provider, now=now)
+    members, dropped, arithmetic = fit(rows_by_model, selected, interval_seconds=interval, cap_seconds=cap)
+    trimmed = [
+        {
+            "model_id": m["model_id"],
+            "endpoint_tag": m["endpoint_tag"],
+            "role": m["role"],
+            "reason": m["reason"],
+            "dropped_because": (
+                "core did not fit the jobs/day baseline beside a tail held to one turn per "
+                f"{cap}s measurement period; lowest-priority member dropped first"
+            ),
+        }
+        for m in dropped
+    ]
     doc: dict[str, Any] = {
         "provider": provider,
         "kind": "core_set",
@@ -296,6 +414,8 @@ def compute(db: Database, *, provider: str = "openrouter", now: datetime | None 
         "core_interval_seconds": interval,
         "member_count": len(members),
         "members": members,
+        "trimmed_count": len(trimmed),
+        "trimmed": trimmed,
         **arithmetic,
     }
     db[PROVIDER_STATE_COLLECTION].update_one({"_id": STATE_ID}, {"$set": doc}, upsert=True)
@@ -320,7 +440,8 @@ def refresh_if_stale(
         fresh = computed_at is not None and now - computed_at < RECOMPUTE_AFTER
         same_policy = doc.get("policy_version") == CORE_SET_POLICY_VERSION
         same_interval = doc.get("core_interval_seconds") == core_interval_seconds()
-        if fresh and same_policy and same_interval:
+        same_cap = doc.get("tail_interval_cap_seconds") == policies.model_measurement_period_seconds()
+        if fresh and same_policy and same_interval and same_cap:
             return doc
     return compute(db, provider=provider, now=now)
 

@@ -103,6 +103,19 @@ def cadence_seconds(fresh_minutes_value: int | None = None) -> int:
     return (fresh_minutes_value if fresh_minutes_value is not None else fresh_minutes()) * 60
 
 
+def model_measurement_period_seconds() -> int:
+    """How often a model's turn is meant to come around.
+
+    A model is rescheduled once its last success passes 1.5x the freshness
+    horizon (health.compute_freshness_status), so that is the period, whatever
+    FRESH_MINUTES is set to. The coverage invariant allows four missed turns
+    (invariants.MODEL_STALENESS_MULTIPLIER), and the core-set tail stretch may
+    slow a model down to one turn per period but never past it. One number for
+    both, so the scheduler cannot drift out of what the invariant assumes.
+    """
+    return int(cadence_seconds() * 1.5)
+
+
 def provider_concurrency(provider: str) -> int:
     env_name = f"BENCHMARK_CONCURRENCY_{provider.upper()}"
     if os.getenv(env_name):

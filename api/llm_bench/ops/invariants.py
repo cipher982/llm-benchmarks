@@ -81,9 +81,10 @@ def provider_progress_max_age() -> timedelta:
 #
 # A model is rescheduled once its last success passes 1.5x the freshness
 # horizon (health.compute_freshness_status), so that is the period, whatever
-# FRESH_MINUTES is set to.
+# FRESH_MINUTES is set to. The core-set tail stretch is bounded by the same
+# number (policies.model_measurement_period_seconds).
 def model_measurement_period() -> timedelta:
-    return timedelta(seconds=policies.cadence_seconds() * 1.5)
+    return timedelta(seconds=policies.model_measurement_period_seconds())
 
 
 # Four turns missed in a row. Wide enough that ordinary jitter and a slow
