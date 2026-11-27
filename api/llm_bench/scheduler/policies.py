@@ -226,7 +226,15 @@ def endpoint_targets_per_pass() -> int:
         return 25
 
 
-ENDPOINT_ROTATION_POLICY_VERSION = 1
+# Bump when tail cadences change. The scheduler stamps each tail endpoint's
+# health doc with the new version and a start time, and
+# `endpoint_targets_are_being_measured` measures lateness from that start, so
+# an endpoint is judged against the new cadence only after three of its own
+# cycles under it.
+# 2: 2026-11-27, the core-set coverage floor cut tail cadences from up to
+#    100 days to 6 days per model turn. Endpoints last sampled under the old
+#    cadence were instantly "three cycles late" without having been skipped.
+ENDPOINT_ROTATION_POLICY_VERSION = 2
 
 
 def endpoint_tier_interval_seconds(provider_count: int) -> int:

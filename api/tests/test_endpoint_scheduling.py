@@ -100,7 +100,7 @@ class TestCandidates:
         docs = list(health.health_collection(db).find({"model_id": "openai/gpt-oss-120b"}))
         # Three endpoints of a one-provider model: three long-tier intervals apart.
         assert {doc["cadence_seconds"] for doc in docs} == {3 * policies.endpoint_tier_interval_seconds(1)}
-        assert {doc["endpoint_rotation_policy_version"] for doc in docs} == {1}
+        assert {doc["endpoint_rotation_policy_version"] for doc in docs} == {policies.ENDPOINT_ROTATION_POLICY_VERSION}
         assert all(doc["endpoint_rotation_policy_started_at"] is not None for doc in docs)
 
     def test_provider_count_change_updates_endpoint_revisit_cadence(self, db):
@@ -211,7 +211,7 @@ class TestRotatingSchedulerPass:
 
         assert cli._endpoint_candidates(db, provider="openrouter") == []
         docs = list(health.health_collection(db).find({"model_id": "m"}))
-        assert {doc["endpoint_rotation_policy_version"] for doc in docs} == {1}
+        assert {doc["endpoint_rotation_policy_version"] for doc in docs} == {policies.ENDPOINT_ROTATION_POLICY_VERSION}
 
     def test_an_unpinned_job_also_blocks_endpoint_rotation(self, db):
         seed_endpoints(db, ["alpha"], model_id="m")
