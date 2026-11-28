@@ -19,6 +19,7 @@ from pymongo import MongoClient
 from llm_bench.cloud.visible_tokens import VISIBLE_TOKEN_MARK
 from llm_bench.config import CloudConfig
 from llm_bench.logging import log_mongo
+from llm_bench.ops.error_rollups import resolved_error_kind
 from llm_bench.ops.error_rollups import upsert_error_rollup
 from llm_bench.ops.error_taxonomy import classify_error
 from llm_bench.scheduler import policies
@@ -148,18 +149,29 @@ def log_error_mongo(
     try:
         classified = classify_error(message=message, exc_type=exc_type)
         fingerprint = classified.fingerprint(provider=provider, model=model_id, stage=stage)
+        rollups = client[db_name][error_rollups_collection_name()]
+        error_kind = classified.kind.value
+        # A fingerprint the classifier already resolved is acted on now, not an
+        # hour later by propagation. Otherwise every recurrence of a known
+        # transient error lands on the job as `unknown`, which the retry policy
+        # treats as terminal.
+        resolved = resolved_error_kind(collection=rollups, fingerprint=fingerprint) if error_kind == "unknown" else None
+        if resolved:
+            error_kind = resolved
         doc = {
             "provider": provider,
             "model_name": model_id,
             "ts": datetime.now(timezone.utc),
             "stage": stage,
             "message": message,
-            "error_kind": classified.kind.value,
+            "error_kind": error_kind,
             "http_status": classified.http_status,
             "provider_error_code": classified.provider_error_code,
             "normalized_message": classified.normalized_message,
             "fingerprint": fingerprint,
         }
+        if resolved:
+            doc["reclassified_by"] = "llm"
         if tb:
             doc["traceback"] = tb
         if provenance:
@@ -186,15 +198,15 @@ def log_error_mongo(
                     doc[key] = provenance[key]
         client[db_name][errors_collection_name()].insert_one(doc)
         upsert_error_rollup(
-            collection=client[db_name][error_rollups_collection_name()],
+            collection=rollups,
             fingerprint=fingerprint,
             provider=provider,
             model_name=model_id,
             stage=stage,
-            error_kind=classified.kind.value,
+            error_kind=error_kind,
             normalized_message=classified.normalized_message,
         )
-        return classified.kind.value
+        return error_kind
     finally:
         if should_close:
             client.close()
