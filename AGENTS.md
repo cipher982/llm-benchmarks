@@ -163,9 +163,13 @@ mongosh "$MONGODB_URI" --eval "db.models.updateOne({provider: 'X', model_id: 'Y'
 **clifford (manual-app).** Coolify was retired from personal infra on 2026-06-26.
 This one command builds and deploys both the dashboard and the runner:
 ```bash
-~/git/me/domains/mytech/bin/manual-app deploy llm-bench-dashboard --repo-dir ~/git/llmbench
+cd ~/git/llmbench && ~/git/me/domains/mytech/bin/manual-app deploy llm-bench-dashboard
 ```
-The deploy gates on the commit being pushed to `origin/main`.
+The deploy gates on the commit being pushed to `origin/main`. Leave out
+`--repo-dir`: `~/git/llmbench` is a plain folder holding two repos, and since
+2026-11-23 manual-app fails on it with "not a git repository" when the flag is
+passed. Run it on cinder; the pre-deploy `next build` needs the dashboard's
+`node_modules`, which cube-ws does not have.
 
 **RND EC2 Bedrock runner (via AWS SSM):**
 ```bash
