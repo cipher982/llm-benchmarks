@@ -94,7 +94,20 @@ class RouteDecision:
 
         if snapshot.get("route_decision_version") != ROUTE_DECISION_VERSION:
             return cls.direct(source_provider, source_model_id, reason="route-decision-version-mismatch")
-        if snapshot.get("state") != "active":
+        if snapshot.get("state") == "cooldown":
+            # A cooldown is a pause, not a verdict. It used to never end: the
+            # job kept its frozen "cooldown" snapshot through every retry and
+            # dead-letter requeue, each run went unpinned, and the worker
+            # rightly refused to credit it to the endpoint. On 2026-11-27 one
+            # Featherless "please try again" left
+            # xiaomi/mimo-v2.6-flash-mopd:featherless/fp8 measured only
+            # unpinned for a day, and endpoint_targets_are_being_measured
+            # went critical.
+            until = snapshot.get("cooldown_until")
+            now_ts = (now or datetime.now(timezone.utc)).timestamp()
+            if not isinstance(until, (int, float)) or now_ts < until:
+                return cls.direct(source_provider, source_model_id, reason="route-state-not-active")
+        elif snapshot.get("state") != "active":
             return cls.direct(source_provider, source_model_id, reason="route-state-not-active")
         if snapshot.get("transport_provider") != OPENROUTER_TRANSPORT:
             return cls.direct(source_provider, source_model_id, reason="invalid-route-transport")

@@ -1,4 +1,5 @@
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 
 import mongomock
@@ -77,6 +78,22 @@ def test_route_cooldown_resolves_direct():
     assert cooled["route_health_state"] == "cooldown"
     assert during.transport_provider == DIRECT_TRANSPORT
     assert during.reason == "route-state-not-active"
+
+
+def test_route_cooldown_ends_and_the_pin_returns():
+    cooled = cooldown_route_snapshot(active_snapshot(), failure_reason="route 429", now=NOW, cooldown_seconds=60)
+    after = RouteDecision.from_snapshot(
+        cooled["source_provider"], cooled["source_model_id"], cooled, now=NOW + timedelta(seconds=61)
+    )
+    no_deadline = {**cooled, "cooldown_until": None}
+
+    assert after.transport_provider == OPENROUTER_TRANSPORT
+    assert after.route_endpoint_tag == "deepinfra/fp8"
+    assert after.reason == "active-endpoint-route"
+    later = NOW + timedelta(days=1)
+    assert RouteDecision.from_snapshot("openrouter", "qwen/qwen3-32b", no_deadline, now=later).reason == (
+        "route-state-not-active"
+    )
 
 
 def test_snapshot_is_copied_when_frozen_and_job_resolution_is_fail_closed():
