@@ -33,6 +33,7 @@ from pymongo.database import Database
 from llm_bench.ops.openrouter_discovery import DEFAULT_BASE_URL
 from llm_bench.ops.openrouter_discovery import is_router
 from llm_bench.ops.openrouter_discovery import utcnow
+from llm_bench.scheduler import mongo
 from llm_bench.scheduler.mongo import collection_name
 from llm_bench.scheduler.mongo import health_collection_name
 
@@ -57,7 +58,7 @@ MISSING_PASSES_BEFORE_RETIREMENT = 3
 
 
 def endpoints_collection_name() -> str:
-    return collection_name("MONGODB_COLLECTION_ENDPOINTS", "bench_endpoints")
+    return mongo.endpoints_collection_name()
 
 
 def endpoint_discovery_runs_collection_name() -> str:

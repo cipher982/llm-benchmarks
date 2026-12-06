@@ -10,6 +10,7 @@ from typing import Any
 from pymongo.collection import Collection
 from pymongo.database import Database
 
+from llm_bench.scheduler.mongo import endpoints_collection_name
 from llm_bench.scheduler.mongo import errors_collection_name
 from llm_bench.scheduler.mongo import health_collection_name
 from llm_bench.scheduler.mongo import heartbeats_collection_name
@@ -116,6 +117,10 @@ def ensure_indexes(db: Database) -> None:
         [("provider", 1), ("model_name", 1), ("ts", -1), ("error_kind", 1)],
         background=True,
     )
+    # Endpoint rows are read and updated by (model_id, endpoint_tag) from the
+    # scheduler, the reaper and the invariants; the collection had no index
+    # but _id, so each was a collection scan.
+    db[endpoints_collection_name()].create_index([("model_id", 1), ("endpoint_tag", 1)])
     # llm_error_classifier.propagate_classifications copies a fingerprint's
     # verdict onto rows still `unknown`. Without this index every one of those
     # updates scanned the whole error collection.

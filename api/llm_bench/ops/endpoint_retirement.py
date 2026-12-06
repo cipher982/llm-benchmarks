@@ -125,18 +125,31 @@ def retire_unmeasurable_endpoints(
     now = now or utcnow()
     retired: list[dict[str, Any]] = []
     collection = db[endpoint_discovery.endpoints_collection_name()]
+    # The reaper calls this every 30 seconds. Endpoints it already retired keep
+    # matching the health query below, so it used to "retire" the same 54 again
+    # on every pass: a job lookup and an endpoint update apiece, each a scan,
+    # and a misleading "Reaper retired 54" log line twice a minute. Skip a
+    # record that is already disabled and whose endpoint is no longer enabled;
+    # retiring it again changes nothing.
+    enabled_endpoints = {
+        (row.get("model_id"), row.get("endpoint_tag"))
+        for row in collection.find({"enabled": True}, {"model_id": 1, "endpoint_tag": 1, "_id": 0})
+    }
 
     for doc in db[health_collection_name()].find(
         {"provider": "openrouter", "endpoint_tag": {"$ne": None}, "last_success_at": None},
         {
             "model_id": 1,
             "endpoint_tag": 1,
+            "enabled": 1,
             "last_error_kind": 1,
             "last_error_message": 1,
             "failures_24h": 1,
             "consecutive_failures": 1,
         },
     ):
+        if doc.get("enabled") is False and (doc.get("model_id"), doc.get("endpoint_tag")) not in enabled_endpoints:
+            continue
         kind, message, attempts = _verdict(db, doc)
         if attempts < MIN_ATTEMPTS or not _is_capability_failure(kind, message):
             continue

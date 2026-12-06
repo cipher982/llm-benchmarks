@@ -87,6 +87,10 @@ def ensure_indexes(db: Database) -> None:
     coll.create_index([("status", 1), ("lease_expires_at", 1)])
     coll.create_index([("job_kind", 1), ("updated_at", -1)])
     coll.create_index([("status", 1), ("last_attempt_error_kind", 1), ("updated_at", -1)])
+    # Endpoint retirement and the endpoint invariants look a target's job up by
+    # (provider, model_id, endpoint_tag). Without this the lookup walked every
+    # OpenRouter job through the claim index, ~4,500 documents per lookup.
+    coll.create_index([("provider", 1), ("model_id", 1), ("endpoint_tag", 1)])
 
 
 def _new_job_doc(

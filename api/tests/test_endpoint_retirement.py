@@ -72,6 +72,36 @@ class TestRetirement:
         )
         assert health_doc["enabled"] is False
 
+    def test_an_already_retired_endpoint_is_not_retired_again(self, db):
+        """The reaper runs every 30 s; a second pass must find nothing to do."""
+        _endpoint(db, "google/gemini-3-pro-image", "google-ai-studio/global")
+        _health(
+            db,
+            "google/gemini-3-pro-image",
+            "google-ai-studio/global",
+            kind="hard_capability",
+            message="model returns images, not text",
+            failures=5,
+        )
+        assert len(endpoint_retirement.retire_unmeasurable_endpoints(db, now=NOW)) == 1
+        assert endpoint_retirement.retire_unmeasurable_endpoints(db, now=NOW) == []
+
+    def test_a_reenabled_endpoint_with_a_disabled_record_is_retired_again(self, db):
+        """Discovery can re-enable the endpoint without touching health."""
+        _endpoint(db, "google/gemini-3-pro-image", "google-ai-studio/global")
+        _health(
+            db,
+            "google/gemini-3-pro-image",
+            "google-ai-studio/global",
+            kind="hard_capability",
+            message="model returns images, not text",
+            failures=5,
+        )
+        endpoint_retirement.retire_unmeasurable_endpoints(db, now=NOW)
+        db[endpoint_discovery.endpoints_collection_name()].update_one({}, {"$set": {"enabled": True}})
+        assert len(endpoint_retirement.retire_unmeasurable_endpoints(db, now=NOW)) == 1
+        assert _enabled(db, "google/gemini-3-pro-image", "google-ai-studio/global") is False
+
     def test_empty_visible_text_alone_never_retires_anything(self, db):
         # A live dry run flagged deepseek-r1-0528 on this message alongside
         # three genuine image endpoints. A reasoning model that spends its

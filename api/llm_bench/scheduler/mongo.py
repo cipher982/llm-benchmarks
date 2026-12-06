@@ -73,6 +73,10 @@ def published_profile_filter(field: str = "benchmark_profile_id") -> dict:
     return {"$or": [{field: {"$exists": False}}, {field: PUBLISHED_PROFILE_ID}]}
 
 
+def endpoints_collection_name() -> str:
+    return collection_name("MONGODB_COLLECTION_ENDPOINTS", "bench_endpoints")
+
+
 def jobs_collection_name() -> str:
     return collection_name("MONGODB_COLLECTION_BENCH_JOBS", "bench_jobs")
 
