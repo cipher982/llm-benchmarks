@@ -116,6 +116,13 @@ def ensure_indexes(db: Database) -> None:
         [("provider", 1), ("model_name", 1), ("ts", -1), ("error_kind", 1)],
         background=True,
     )
+    # llm_error_classifier.propagate_classifications copies a fingerprint's
+    # verdict onto rows still `unknown`. Without this index every one of those
+    # updates scanned the whole error collection.
+    db[errors_collection_name()].create_index(
+        [("fingerprint", 1), ("error_kind", 1)],
+        background=True,
+    )
 
 
 def compute_freshness_status(
@@ -221,7 +228,27 @@ def refresh_model_health_doc(
     )
 
 
+# How far a stored `staleness_seconds` may lag before a pass rewrites it. The
+# field is a snapshot for readers (dashboard payloads, scheduler priority);
+# cadences are hours to days, so a quarter hour of lag changes no decision.
+STALENESS_REFRESH_SECONDS = 900
+
+
 def refresh_all_model_docs(db: Database, *, cadence_seconds: int, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Bring every model-level health record in line with the catalogue.
+
+    Runs at the start of every scheduler pass (every 30 seconds). It used to
+    issue one find_one and one update_one per model, about 2,200 of each, and
+    every update really modified the document because `updated_at` and
+    `staleness_seconds` move with the clock. That was most of the 17 GB/day the
+    daemon exchanged with mongod and 70 updates/s for a result that changes a
+    few times a day.
+
+    Now one query reads the records and only those whose enabled flag, cadence
+    or freshness status changed, or whose stored staleness has drifted more than
+    STALENESS_REFRESH_SECONDS, are written. Missing records are still created
+    through refresh_model_health_doc.
+    """
     now = now or utcnow()
     models = list(
         db[models_collection_name()].find(
@@ -229,21 +256,76 @@ def refresh_all_model_docs(db: Database, *, cadence_seconds: int, now: datetime 
             {"provider": 1, "model_id": 1, "enabled": 1, "deprecated": 1},
         )
     )
+    coll = health_collection(db)
+    existing: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for doc in coll.find(
+        {"endpoint_tag": {"$in": [None, ""]}},
+        {
+            "provider": 1,
+            "model_id": 1,
+            "last_success_at": 1,
+            "enabled": 1,
+            "cadence_seconds": 1,
+            "freshness_status": 1,
+            "staleness_seconds": 1,
+        },
+    ):
+        existing.setdefault((doc.get("provider"), doc.get("model_id")), doc)
+
     for model in models:
         provider = model.get("provider")
         model_id = model.get("model_id")
         if not provider or not model_id:
             continue
-        refresh_model_health_doc(
-            db,
-            provider=provider,
-            model_id=model_id,
-            enabled=bool(model.get("enabled", False)),
-            deprecated=bool(model.get("deprecated", False)),
+        enabled = bool(model.get("enabled", False))
+        deprecated = bool(model.get("deprecated", False))
+        doc = existing.get((provider, model_id))
+        if doc is None:
+            refresh_model_health_doc(
+                db,
+                provider=provider,
+                model_id=model_id,
+                enabled=enabled,
+                deprecated=deprecated,
+                cadence_seconds=cadence_seconds,
+                now=now,
+            )
+            continue
+        effective_enabled = enabled and not deprecated
+        freshness_status, staleness_seconds = compute_freshness_status(
+            enabled=effective_enabled,
             cadence_seconds=cadence_seconds,
+            last_success_at=doc.get("last_success_at"),
             now=now,
         )
+        if (
+            doc.get("enabled") == effective_enabled
+            and doc.get("cadence_seconds") == cadence_seconds
+            and doc.get("freshness_status") == freshness_status
+            and _staleness_current(doc.get("staleness_seconds"), staleness_seconds)
+        ):
+            continue
+        changes = {
+            "enabled": effective_enabled,
+            "cadence_seconds": cadence_seconds,
+            "staleness_seconds": staleness_seconds,
+            "freshness_status": freshness_status,
+            "updated_at": now,
+        }
+        coll.update_one({"_id": doc["_id"]}, {"$set": changes})
+        # Keep the snapshot current so a duplicate catalogue row for the same
+        # model compares against what was just written (last row wins, as it
+        # did when every row was rewritten).
+        doc.update(changes)
     return models
+
+
+def _staleness_current(stored: Any, computed: int | None) -> bool:
+    if computed is None or stored is None:
+        return stored == computed
+    if not isinstance(stored, (int, float)):
+        return False
+    return abs(computed - stored) <= STALENESS_REFRESH_SECONDS
 
 
 def backfill_from_metrics(db: Database, *, cadence_seconds: int, now: datetime | None = None) -> int:

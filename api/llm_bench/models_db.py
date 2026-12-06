@@ -2,10 +2,13 @@
 Model catalog loader from MongoDB only.
 Returns a dict: {provider: [model_ids]}.
 """
-import os
-from typing import Dict, List, Tuple
 
-from pymongo import MongoClient
+import os
+from typing import Dict
+from typing import List
+from typing import Tuple
+
+from llm_bench.scheduler.mongo import mongo_client
 
 
 def load_provider_models() -> Dict[str, List[str]]:
@@ -16,7 +19,8 @@ def load_provider_models() -> Dict[str, List[str]]:
     db_name = os.getenv("MONGODB_DB", "llm-bench")
     coll_name = os.getenv("MONGODB_COLLECTION_MODELS", "models")
 
-    client = MongoClient(uri)
+    # The shared per-process client: this runs on every 30-second scheduler pass.
+    client = mongo_client()
     try:
         coll = client[db_name][coll_name]
         cursor = coll.find(

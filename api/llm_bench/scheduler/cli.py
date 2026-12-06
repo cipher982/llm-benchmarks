@@ -144,6 +144,17 @@ def _pinned_profiles(db, *, provider: str) -> dict[tuple[str, str], str]:
     return out
 
 
+# The fields endpoint scheduling reads from a health record. These lookups run
+# for every endpoint row on every 30-second pass, so fetching whole documents
+# was a large share of the daemon's Mongo traffic.
+ENDPOINT_HEALTH_FIELDS = {
+    "cadence_seconds": 1,
+    "endpoint_rotation_policy_version": 1,
+    "last_attempt_at": 1,
+    "last_success_at": 1,
+}
+
+
 def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> list[tuple[float, str, str, int]]:
     """Endpoint candidates under the provider-count rotating tier policy.
 
@@ -194,7 +205,7 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
 
     def own_lane(model_id: str, tag: str, interval: int, active: bool) -> None:
         query = health.health_filter(provider, model_id, tag)
-        doc = health_coll.find_one(query)
+        doc = health_coll.find_one(query, ENDPOINT_HEALTH_FIELDS)
         if not doc:
             try:
                 health.refresh_model_health_doc(
@@ -203,7 +214,7 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
             except Exception as exc:  # noqa: BLE001
                 print(f"endpoint health registration failed {model_id}:{tag}: {exc}", flush=True)
                 return
-            doc = health_coll.find_one(query)
+            doc = health_coll.find_one(query, ENDPOINT_HEALTH_FIELDS)
         if not doc:
             return
         if doc.get("cadence_seconds") != interval:
@@ -246,7 +257,7 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
         for row in tail_rows:
             tag = row["endpoint_tag"]
             query = health.health_filter(provider, model_id, tag)
-            doc = health_coll.find_one(query)
+            doc = health_coll.find_one(query, ENDPOINT_HEALTH_FIELDS)
             if not doc:
                 try:
                     health.refresh_model_health_doc(
@@ -260,7 +271,7 @@ def _endpoint_candidates(db, *, provider: str, now: datetime | None = None) -> l
                 except Exception as exc:  # noqa: BLE001
                     print(f"endpoint health registration failed {model_id}:{tag}: {exc}", flush=True)
                     continue
-                doc = health_coll.find_one(query)
+                doc = health_coll.find_one(query, ENDPOINT_HEALTH_FIELDS)
             if not doc:
                 continue
             health_updates = {}
@@ -363,7 +374,10 @@ def scheduler_pass(*, providers: str | None, limit: int, cadence_seconds: int) -
                 # Model-level freshness only. Endpoint health records live in
                 # the same collection and would otherwise satisfy this lookup,
                 # letting one endpoint's run stand in for the model's.
-                doc = health.health_collection(db).find_one(health.health_filter(provider, model_id, None))
+                doc = health.health_collection(db).find_one(
+                    health.health_filter(provider, model_id, None),
+                    {"freshness_status": 1, "staleness_seconds": 1},
+                )
                 if not doc:
                     continue
                 if doc.get("freshness_status") not in {"stale", "critical", "never_run"}:

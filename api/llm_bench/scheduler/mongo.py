@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 
 from pymongo import MongoClient
 
@@ -13,9 +14,36 @@ def mongo_env() -> tuple[str, str]:
     return uri, db_name
 
 
+class _SharedMongoClient(MongoClient):
+    """A process-wide client whose close() is a no-op.
+
+    Every daemon loop used to open its own MongoClient per iteration and close
+    it again: about 44,000 connections and 13,000 authentications a day against
+    mongod, and 73 MB/day of connect, auth and disconnect lines in its log
+    (more than the slow-query log). A MongoClient is thread-safe and pools its
+    own connections, so one per process serves every loop. Call sites keep
+    their `finally: client.close()`; it no longer tears the pool down.
+    """
+
+    def close(self) -> None:  # noqa: D401 - shared for the life of the process
+        return None
+
+
+_SHARED_CLIENTS: dict[tuple[int, str], MongoClient] = {}
+_SHARED_CLIENTS_LOCK = threading.Lock()
+
+
 def mongo_client() -> MongoClient:
     uri, _ = mongo_env()
-    return MongoClient(uri)
+    # Keyed by pid as well: the runner spawns child processes, and a client
+    # must never be carried across a process boundary.
+    key = (os.getpid(), uri)
+    with _SHARED_CLIENTS_LOCK:
+        client = _SHARED_CLIENTS.get(key)
+        if client is None:
+            client = _SharedMongoClient(uri)
+            _SHARED_CLIENTS[key] = client
+    return client
 
 
 def collection_name(env_name: str, default: str) -> str:

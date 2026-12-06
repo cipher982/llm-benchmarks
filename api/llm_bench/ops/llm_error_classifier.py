@@ -378,6 +378,11 @@ async def classify_unclassified_rollups(
         client.close()
 
 
+# Fingerprints per $in. Keeps each command far below the 16 MB BSON limit
+# (a fingerprint is a 64-character hex digest).
+PROPAGATION_CHUNK = 1000
+
+
 def propagate_classifications(client: MongoClient, db_name: str) -> dict[str, int]:
     """Copy resolved kinds onto the error rows and jobs that act on them.
 
@@ -417,12 +422,26 @@ def propagate_classifications(client: MongoClient, db_name: str) -> dict[str, in
         return {"errors_updated": 0, "jobs_updated": 0}
 
     stats = {"errors_updated": 0, "jobs_updated": 0}
+    # One update per kind, not per fingerprint. This used to issue one
+    # update_many per resolved fingerprint (2,411 every pass) against an
+    # unindexed field of a 1.58M-row collection: each was a full scan, so a
+    # pass cost about 39 mongod core-minutes and matched almost nothing (2 rows
+    # in 35,626 updates over 25 h). The ({fingerprint, error_kind}) index from
+    # health.ensure_indexes makes each grouped update touch only the rows that
+    # still need a verdict.
+    by_kind: dict[str, list[str]] = {}
     for fingerprint, kind in resolved.items():
-        result = errors.update_many(
-            {"fingerprint": fingerprint, "error_kind": {"$in": [None, "unknown"]}},
-            {"$set": {"error_kind": kind, "reclassified_by": "llm"}},
-        )
-        stats["errors_updated"] += result.modified_count
+        by_kind.setdefault(kind, []).append(fingerprint)
+    for kind, fingerprints in sorted(by_kind.items()):
+        for start in range(0, len(fingerprints), PROPAGATION_CHUNK):
+            result = errors.update_many(
+                {
+                    "fingerprint": {"$in": fingerprints[start : start + PROPAGATION_CHUNK]},
+                    "error_kind": {"$in": [None, "unknown"]},
+                },
+                {"$set": {"error_kind": kind, "reclassified_by": "llm"}},
+            )
+            stats["errors_updated"] += result.modified_count
 
     for job in jobs.find(
         {"status": "dead_letter", "last_attempt_error_kind": "unknown"},

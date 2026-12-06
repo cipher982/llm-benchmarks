@@ -22,7 +22,7 @@ def test_every_model_can_be_scheduled_even_past_the_cap():
     enqueued = []
 
     class FakeHealthCollection:
-        def find_one(self, query):
+        def find_one(self, query, projection=None):
             return _health_doc(staleness[query["model_id"]])
 
     with (
@@ -52,7 +52,7 @@ def test_the_cap_takes_the_stalest_first():
     enqueued = []
 
     class FakeHealthCollection:
-        def find_one(self, query):
+        def find_one(self, query, projection=None):
             return _health_doc(staleness[query["model_id"]])
 
     with (
@@ -80,7 +80,7 @@ def test_dead_lettered_rows_do_not_consume_the_per_pass_cap():
     attempted = []
 
     class FakeHealthCollection:
-        def find_one(self, query):
+        def find_one(self, query, projection=None):
             return _health_doc(staleness[query["model_id"]])
 
     def enqueue(*args, **kwargs):

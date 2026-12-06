@@ -303,6 +303,11 @@ Categories: `gotcha`, `pattern`, `deploy`, `perf`, `data`.
   50x cap; when the catalogue shrank and new releases grew the core to 46 endpoints, the stretch reached 8x and the
   1-2 provider tier waited 33 days per turn against the 24-day coverage horizon. 61 listed, healthy models were
   unmeasured by design, with no error anywhere. Bound any cadence multiplier by the period the invariant assumes.
+- (2026-12-06) [perf] Check per-pass Mongo cost with `db.adminCommand({top:1})` deltas and
+  mongod's slow-query log, not row counts. The 30-second scheduler pass rewrote all ~2,200
+  model health docs (clock fields made every write real), the classifier ran 2,411 unindexed
+  full scans of `errors_cloud` an hour, and every loop opened its own MongoClient: 17 GB/day
+  of traffic, ~0.4 mongod core for the classifier alone, and 136 MB/day of mongod log.
 - (2026-08-05) [gotcha] `invariants.evaluate` writes to `bench_check_runs` by
   default. Pass `record=False` for any exploratory or fault-injection run: the
   watchdog endpoint and the external dead man both read the newest row, so a
